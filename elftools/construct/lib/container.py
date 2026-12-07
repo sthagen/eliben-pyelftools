@@ -10,9 +10,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from typing import Concatenate, ParamSpec, TypeVar
-
-    from typing_extensions import Self  # 3.11+
+    from typing import Concatenate, ParamSpec, Self, TypeVar
 
     from ..core import Construct
     from .hex import HexString
@@ -75,8 +73,12 @@ class Container(MutableMapping[str, Any]):
     def __getitem__(self, name: Literal[
         "ch_type",
         "sh_type",
-        "n_name", "n_type",
-        "tag", "vendor_name",
+        "n_type",
+        "tag",
+    ]) -> str | int: ...
+    @overload
+    def __getitem__(self, name: Literal[
+        "n_name", "vendor_name",
     ]) -> str: ...
     @overload
     def __getitem__(self, name: Literal[

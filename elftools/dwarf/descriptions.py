@@ -26,7 +26,7 @@ from .constants import (
     DW_VIS,
 )
 from .die import DIE
-from .dwarf_expr import DWARFExprParser
+from .dwarf_expr import DW_OP_name2opcode, DWARFExprParser
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -96,7 +96,7 @@ def describe_CFI_instructions(entry: CFIEntry) -> str:
             case DW_CFA.restore | DW_CFA.restore_extended | DW_CFA.undefined | DW_CFA.same_value | DW_CFA.def_cfa_register:
                 s += f'  {name}: {_full_reg_name(instr.args[0])}\n'
             case DW_CFA.register:
-                s += f'  {name}: {_full_reg_name(instr.args[0])} in {_full_reg_name(instr.args[1])}'
+                s += f'  {name}: {_full_reg_name(instr.args[0])} in {_full_reg_name(instr.args[1])}\n'
             case DW_CFA.set_loc:
                 pc = instr.args[0]
                 assert pc is not None
@@ -140,8 +140,8 @@ def describe_CFI_register_rule(rule: RegisterRule) -> str:
         s += f'{int(rule.arg):+}'
     elif rule.type == 'REGISTER':
         assert isinstance(rule.arg, int)
-        reg = describe_reg_name(rule.arg)
-        s += reg
+        reg = describe_reg_name(rule.arg, _MACHINE_ARCH, False)
+        s += f'r{rule.arg}' + (f' ({reg})' if reg else '')
     return s
 
 
@@ -189,6 +189,8 @@ def describe_reg_name(regnum: int, machine_arch: str | None = None, default: boo
         return _REG_NAMES_AArch64[regnum]
     elif machine_arch == 'LoongArch' and 0 <= regnum < len(_REG_NAMES_LoongArch):
         return _REG_NAMES_LoongArch[regnum]
+    elif machine_arch == 'RISC-V' and regnum in _REG_NAMES_RISCV:
+        return _REG_NAMES_RISCV[regnum]
     elif default:
         return f'r{regnum}'
     else:
@@ -246,6 +248,14 @@ def _describe_attr_strp(attr: AttributeValue, die: DIE, section_offset: int) -> 
 def _describe_attr_line_strp(attr: AttributeValue, die: DIE, section_offset: int) -> str:
     return f'(indirect line string, offset: {_format_hex(attr.raw_value)}): {bytes2str(attr.value)}'
 
+def _describe_attr_strx(attr: AttributeValue, die: DIE, section_offset: int) -> str:
+    return f'(indexed string: {_format_hex(attr.raw_value)}): {bytes2str(attr.value)}'
+
+def _describe_attr_index(attr: AttributeValue, die: DIE, section_offset: int) -> str:
+    # addrx, loclistx and rnglistx: the index and the address or offset it
+    # resolves to
+    return f'(index: {_format_hex(attr.raw_value)}): {_format_hex(attr.value)}'
+
 def _describe_attr_string(attr: AttributeValue, die: DIE, section_offset: int) -> str:
     return bytes2str(attr.value)
 
@@ -262,6 +272,10 @@ def _describe_attr_present(attr: AttributeValue, die: DIE, section_offset: int) 
     return '1'
 
 def _describe_attr_block(attr: AttributeValue, die: DIE, section_offset: int) -> str:
+    # readelf leaves out the bytes of a block that starts with DW_OP_addrx,
+    # only the decoded expression follows
+    if attr.value and attr.value[0] == DW_OP_name2opcode['DW_OP_addrx']:
+        return ''
     s = f'{len(attr.value)} byte block: '
     s += ' '.join(f'{item:x}' for item in attr.value) + ' '
     return s
@@ -288,6 +302,18 @@ _ATTR_DESCRIPTION_MAP = defaultdict(
     DW_FORM_string=_describe_attr_string,
     DW_FORM_strp=_describe_attr_strp,
     DW_FORM_line_strp=_describe_attr_line_strp,
+    DW_FORM_strx=_describe_attr_strx,
+    DW_FORM_strx1=_describe_attr_strx,
+    DW_FORM_strx2=_describe_attr_strx,
+    DW_FORM_strx3=_describe_attr_strx,
+    DW_FORM_strx4=_describe_attr_strx,
+    DW_FORM_addrx=_describe_attr_index,
+    DW_FORM_addrx1=_describe_attr_index,
+    DW_FORM_addrx2=_describe_attr_index,
+    DW_FORM_addrx3=_describe_attr_index,
+    DW_FORM_addrx4=_describe_attr_index,
+    DW_FORM_loclistx=_describe_attr_index,
+    DW_FORM_rnglistx=_describe_attr_index,
     DW_FORM_block1=_describe_attr_block,
     DW_FORM_block2=_describe_attr_block,
     DW_FORM_block4=_describe_attr_block,
@@ -486,8 +512,9 @@ _DWARF_EXPR_DUMPER_CACHE: dict[int, ExprDumper] = {}
 def _location_list_extra(attr: AttributeValue, die: DIE, section_offset: int) -> str:
     # According to section 2.6 of the DWARF spec v3, class loclistptr means
     # a location list, and class block means a location expression.
-    # DW_FORM.sec_offset is new in DWARFv4 as a section offset.
-    if attr.form in ('DW_FORM_data4', 'DW_FORM_data8', 'DW_FORM_sec_offset'):
+    # DW_FORM.sec_offset is new in DWARFv4 as a section offset, and
+    # DW_FORM_loclistx in DWARFv5 as an index into the offset table.
+    if attr.form in ('DW_FORM_data4', 'DW_FORM_data8', 'DW_FORM_sec_offset', 'DW_FORM_loclistx'):
         return '(location list)'
     else:
         return describe_DWARF_expr(attr.value, die.cu.structs, die.cu.cu_offset)
@@ -553,6 +580,7 @@ _EXTRA_INFO_DESCRIPTION_MAP = defaultdict(
         _DESCR_DW_ORD, '(undefined)'),
     DW_AT_frame_base=_location_list_extra,
     DW_AT_location=_location_list_extra,
+    DW_AT_loclists_base=_location_list_extra,
     DW_AT_string_length=_location_list_extra,
     DW_AT_return_addr=_location_list_extra,
     DW_AT_data_member_location=_data_member_location_extra,
@@ -625,6 +653,21 @@ _REG_NAMES_LoongArch = [
     '$ft8', '$ft9', '$ft10', '$ft11', '$ft12', '$ft13', '$ft14', '$ft15',
     '$fs0', '$fs1', '$fs2', '$fs3', '$fs4', '$fs5', '$fs6', '$fs7',
 ]
+
+
+# https://riscv-non-isa.github.io/riscv-elf-psabi-doc/#_dwarf_register_numbers
+# Use ABI names, as readelf does. DWARF registers 64-95 have no names.
+_REG_NAMES_RISCV = dict(enumerate([
+    'zero', 'ra', 'sp', 'gp', 'tp', 't0', 't1', 't2',
+    's0', 's1', 'a0', 'a1', 'a2', 'a3', 'a4', 'a5',
+    'a6', 'a7', 's2', 's3', 's4', 's5', 's6', 's7',
+    's8', 's9', 's10', 's11', 't3', 't4', 't5', 't6',
+    'ft0', 'ft1', 'ft2', 'ft3', 'ft4', 'ft5', 'ft6', 'ft7',
+    'fs0', 'fs1', 'fa0', 'fa1', 'fa2', 'fa3', 'fa4', 'fa5',
+    'fa6', 'fa7', 'fs2', 'fs3', 'fs4', 'fs5', 'fs6', 'fs7',
+    'fs8', 'fs9', 'fs10', 'fs11', 'ft8', 'ft9', 'ft10', 'ft11',
+]))
+_REG_NAMES_RISCV.update((96 + n, f'v{n}') for n in range(32))
 
 
 class ExprDumper:
@@ -722,5 +765,7 @@ class ExprDumper:
             return f"{opcode_name}: {int(args[0])} ({describe_reg_name(args[0], _MACHINE_ARCH)}) <0x{args[1] + cu_offset:x}>"
         elif opcode_name == 'DW_OP_bit_piece':
             return f'{opcode_name}: size: {args[0]} offset: {args[1]}'
+        elif opcode_name in ('DW_OP_addrx', 'DW_OP_GNU_addr_index', 'DW_OP_GNU_const_index'):
+            return f'{opcode_name} <{_format_hex(args[0])}>'
         else:
             return f'<unknown {opcode_name}>'

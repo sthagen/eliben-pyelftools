@@ -26,6 +26,7 @@ from .enums import (
     ENUM_RELOC_TYPE_MIPS,
     ENUM_RELOC_TYPE_PPC,
     ENUM_RELOC_TYPE_PPC64,
+    ENUM_RELOC_TYPE_RISCV,
     ENUM_RELOC_TYPE_S390X,
     ENUM_SH_TYPE_BASE,
     ENUM_RELOC_TYPE_i386,
@@ -51,18 +52,18 @@ def describe_ei_data(x: str) -> str:
     return _DESCR_EI_DATA.get(x, _unknown)
 
 
-def describe_ei_version(x: str) -> str:
+def describe_ei_version(x: str | int) -> str:
     s = str(ENUM_E_VERSION.get(x, f"{x} <unknown>"))
     if x == 'EV_CURRENT':
         s += ' (current)'
     return s
 
 
-def describe_ei_osabi(x: str) -> str:
+def describe_ei_osabi(x: str | int) -> str:
     return _DESCR_EI_OSABI.get(x, _unknown)
 
 
-def describe_e_type(x: str, elffile: ELFFile | None = None) -> str:
+def describe_e_type(x: str | int, elffile: ELFFile | None = None) -> str:
     if elffile is not None and x == 'ET_DYN':
         # Detect whether this is a normal SO or a PIE executable
         dynamic = elffile.get_section_by_name('.dynamic')
@@ -74,11 +75,11 @@ def describe_e_type(x: str, elffile: ELFFile | None = None) -> str:
     return _DESCR_E_TYPE.get(x, _unknown)
 
 
-def describe_e_machine(x: str) -> str:
+def describe_e_machine(x: str | int) -> str:
     return _DESCR_E_MACHINE.get(x, _unknown)
 
 
-def describe_e_version_numeric(x: str) -> str:
+def describe_e_version_numeric(x: str | int) -> str:
     return f"{ENUM_E_VERSION.get(x, x):#x}"
 
 
@@ -137,15 +138,21 @@ def describe_sh_flags(x: int) -> str:
     return s
 
 
-def describe_symbol_type(x: str) -> str:
+def describe_symbol_type(x: str | int) -> str:
     return _DESCR_ST_INFO_TYPE.get(x, _unknown)
 
 
-def describe_symbol_bind(x: str) -> str:
+def describe_symbol_bind(x: str | int, elffile: ELFFile | None = None) -> str:
+    if x == 'STB_LOOS':
+        # STB_GNU_UNIQUE shares value 10 with STB_LOOS, but only has its GNU
+        # meaning when the file uses the GNU/Linux OS ABI.
+        if elffile is not None and elffile['e_ident']['EI_OSABI'] == 'ELFOSABI_LINUX':
+            return 'UNIQUE'
+        return '<OS specific>: 10'
     return _DESCR_ST_INFO_BIND.get(x, _unknown)
 
 
-def describe_symbol_visibility(x: str) -> str:
+def describe_symbol_visibility(x: str | int) -> str:
     return _DESCR_ST_VISIBILITY.get(x, _unknown)
 
 
@@ -184,6 +191,8 @@ def describe_reloc_type(x: int, elffile: ELFFile) -> str:
         return _DESCR_RELOC_TYPE_MIPS.get(x, _unknown)
     elif arch == 'LoongArch':
         return _DESCR_RELOC_TYPE_LOONGARCH.get(x, _unknown)
+    elif arch == 'RISC-V':
+        return _DESCR_RELOC_TYPE_RISCV.get(x, _unknown)
     else:
         return f'unrecognized: {x & 4294967295:-7x}'
 
@@ -216,7 +225,7 @@ def describe_syminfo_flags(x: int) -> str:
         SUNW_SYMINFO_FLAGS.SYMINFO_FLG_DEFERRED) if x & flag)
 
 
-def describe_symbol_boundto(x: str) -> str:
+def describe_symbol_boundto(x: str | int) -> str:
     return _DESCR_SYMINFO_BOUNDTO.get(x, f'{x:>3}')
 
 
@@ -227,39 +236,29 @@ def describe_ver_flags(x: int) -> str:
         VER_FLAGS.VER_FLG_INFO) if x & flag)
 
 
-def describe_note(x: Container, machine: str) -> str:
+def describe_note(x: Container, machine: str | int) -> str:
     n_desc = x['n_desc']
     desc = ''
     if x['n_type'] == 'NT_GNU_ABI_TAG':
-        if x['n_name'] == 'GNU':
-            os_name = _DESCR_NOTE_ABI_TAG_OS.get(n_desc['abi_os'], _unknown)
-            desc = (
-                f"\n    OS: {os_name}, ABI: {n_desc['abi_major']:d}."
-                f"{n_desc['abi_minor']:d}.{n_desc['abi_tiny']:d}"
-            )
-        else:
-            desc = f'\n   description data: {bytes(x["n_descdata"]).hex()} '
+        os_name = _DESCR_NOTE_ABI_TAG_OS.get(n_desc['abi_os'], _unknown)
+        desc = (
+            f"\n    OS: {os_name}, ABI: {n_desc['abi_major']:d}."
+            f"{n_desc['abi_minor']:d}.{n_desc['abi_tiny']:d}"
+        )
     elif x['n_type'] == 'NT_GNU_BUILD_ID':
         desc = f'\n    Build ID: {n_desc}'
     elif x['n_type'] == 'NT_GNU_GOLD_VERSION':
         desc = f'\n    Version: {n_desc}'
     elif x['n_type'] == 'NT_GNU_PROPERTY_TYPE_0':
-        if x['n_name'] == 'GNU':
-            desc = '\n      Properties: ' + describe_note_gnu_properties(x['n_desc'], machine)
-        else:
-            desc = f'\n   description data: {bytes(x["n_descdata"]).hex()} '
+        desc = '\n      Properties: ' + describe_note_gnu_properties(x['n_desc'], machine)
     else:
         desc = f'\n      description data: {bytes(n_desc).hex()}'
 
-    if x['n_type'] == 'NT_GNU_ABI_TAG' and x['n_name'] == 'Android':
-        note_type = 'NT_VERSION'
-        note_type_desc = 'version'
-    else:
-        note_type = (x['n_type'] if isinstance(x['n_type'], str)
-                    else 'Unknown note type:')
-        note_type_desc = ('0x{:08x}'.format(x['n_type'])
-                        if isinstance(x['n_type'], int) else
-                        _DESCR_NOTE_N_TYPE.get(x['n_type'], _unknown))
+    note_type = (x['n_type'] if isinstance(x['n_type'], str)
+                else 'Unknown note type:')
+    note_type_desc = ('0x{:08x}'.format(x['n_type'])
+                    if isinstance(x['n_type'], int) else
+                    _DESCR_NOTE_N_TYPE.get(x['n_type'], _unknown))
     return f'{note_type} ({note_type_desc}){desc}'
 
 
@@ -313,7 +312,7 @@ def describe_note_gnu_property_bitmap_and(
     ]
     return '{}: {}'.format(prefix, ', '.join(descs))
 
-def describe_note_gnu_properties(properties: list[Container], machine: str) -> str:
+def describe_note_gnu_properties(properties: list[Container], machine: str | int) -> str:
     descriptions = []
     for prop in properties:
         t: str | int = prop.pr_type
@@ -661,6 +660,7 @@ _DESCR_VER_FLAGS = {
 
 # PT_NOTE section types
 _DESCR_NOTE_N_TYPE = {
+    "NT_VERSION": 'version',
     "NT_GNU_ABI_TAG": 'ABI version tag',
     "NT_GNU_HWCAP": 'DSO-supplied software HWCAP info',
     "NT_GNU_BUILD_ID": 'unique build ID bitstring',
@@ -751,6 +751,7 @@ _DESCR_RELOC_TYPE_PPC = _reverse_dict(ENUM_RELOC_TYPE_PPC)
 _DESCR_RELOC_TYPE_S390X = _reverse_dict(ENUM_RELOC_TYPE_S390X)
 _DESCR_RELOC_TYPE_MIPS = _reverse_dict(ENUM_RELOC_TYPE_MIPS)
 _DESCR_RELOC_TYPE_LOONGARCH = _reverse_dict(ENUM_RELOC_TYPE_LOONGARCH)
+_DESCR_RELOC_TYPE_RISCV = _reverse_dict(ENUM_RELOC_TYPE_RISCV)
 
 _low_priority_D_TAG = (
     # these are 'meta-tags' marking semantics of numeric ranges of the enum

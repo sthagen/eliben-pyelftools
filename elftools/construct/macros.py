@@ -39,8 +39,7 @@ from .lib import BitStreamReader, BitStreamWriter, Container, decode_bin, encode
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Mapping
-
-    from typing_extensions import Unpack  # Py3.11+
+    from typing import Unpack
 
     from .adapters import Adapter
     from .core import Construct, Subconstruct, _Pass
@@ -647,11 +646,13 @@ def PascalString(
     b'\x00\x05hello'
     """
 
+    length_name = length_field.name
+    assert length_name is not None
     return StringAdapter(
         LengthValueAdapter(
             Sequence(name,
                 length_field,
-                Field("data", lambda ctx: ctx[length_field.name]),
+                Field("data", lambda ctx: ctx[length_name]),
             )
         ),
         encoding=encoding,

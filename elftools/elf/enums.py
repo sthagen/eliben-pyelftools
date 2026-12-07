@@ -3,6 +3,10 @@
 #
 # Mappings of enum names to values
 #
+# Enums with _default_=Pass decode recognized values to names (str) and
+# preserve unrecognized values as integers. This lets callers inspect files
+# containing newer or vendor-specific values without losing the raw value.
+#
 # Eli Bendersky (eliben@gmail.com)
 # This code is in the public domain
 #-------------------------------------------------------------------------------
@@ -503,6 +507,16 @@ ENUM_ST_SHNDX: Mapping[str, int] = dict(
     _default_=Pass,
 )
 
+# Inverse mappings for the symbol-table enums above, used by the struct-based
+# symbol decoding in elf/sections.py. As with DW_FORM_raw2name, the
+# _default_=Pass sentinel is harmless here: lookups are by integer value
+# and Pass is never an integer key.
+ST_INFO_BIND_raw2name: Mapping[int, str] = {v: k for k, v in ENUM_ST_INFO_BIND.items()}
+ST_INFO_TYPE_raw2name: Mapping[int, str] = {v: k for k, v in ENUM_ST_INFO_TYPE.items()}
+ST_VISIBILITY_raw2name: Mapping[int, str] = {v: k for k, v in ENUM_ST_VISIBILITY.items()}
+ST_LOCAL_raw2name: Mapping[int, str] = {v: k for k, v in ENUM_ST_LOCAL.items()}
+ST_SHNDX_raw2name: Mapping[int, str] = {v: k for k, v in ENUM_ST_SHNDX.items()}
+
 # d_tag
 ENUM_D_TAG_COMMON: Mapping[str, int] = dict(
     DT_NULL=0,
@@ -640,16 +654,20 @@ ENUM_D_TAG_AARCH64: Mapping[str, int] = dict(
     DT_AARCH64_BTI_PLT=0x70000001,
 )
 
+ENUM_D_TAG_PPC: Mapping[str, int] = dict(
+    DT_PPC_GOT=0x70000000,
+)
+
 # Here is the mapping from e_machine enum to the extra dynamic tags which it
 # validates. Solaris is missing from this list because its inclusion is not
 # controlled by e_machine but rather e_ident[EI_OSABI].
-# TODO: add the rest of the machine-specific dynamic tags, not just mips and
-# solaris
+# TODO: add the remaining machine-specific dynamic tags.
 
 ENUMMAP_EXTRA_D_TAG_MACHINE: Mapping[str, Mapping[str, int]] = dict(
     EM_MIPS=ENUM_D_TAG_MIPS,
     EM_MIPS_RS3_LE=ENUM_D_TAG_MIPS,
-    EM_AARCH64=ENUM_D_TAG_AARCH64
+    EM_AARCH64=ENUM_D_TAG_AARCH64,
+    EM_PPC=ENUM_D_TAG_PPC,
 )
 
 # Here is the full combined mapping from tag name to value
@@ -957,6 +975,68 @@ ENUM_RELOC_TYPE_LOONGARCH: Mapping[str, int] = dict(
     _default_=Pass,
 )
 
+# https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#relocations
+ENUM_RELOC_TYPE_RISCV: Mapping[str, int] = dict(
+    R_RISCV_NONE=0,
+    R_RISCV_32=1,
+    R_RISCV_64=2,
+    R_RISCV_RELATIVE=3,
+    R_RISCV_COPY=4,
+    R_RISCV_JUMP_SLOT=5,
+    R_RISCV_TLS_DTPMOD32=6,
+    R_RISCV_TLS_DTPMOD64=7,
+    R_RISCV_TLS_DTPREL32=8,
+    R_RISCV_TLS_DTPREL64=9,
+    R_RISCV_TLS_TPREL32=10,
+    R_RISCV_TLS_TPREL64=11,
+    R_RISCV_TLSDESC=12,
+    R_RISCV_BRANCH=16,
+    R_RISCV_JAL=17,
+    R_RISCV_CALL=18,
+    R_RISCV_CALL_PLT=19,
+    R_RISCV_GOT_HI20=20,
+    R_RISCV_TLS_GOT_HI20=21,
+    R_RISCV_TLS_GD_HI20=22,
+    R_RISCV_PCREL_HI20=23,
+    R_RISCV_PCREL_LO12_I=24,
+    R_RISCV_PCREL_LO12_S=25,
+    R_RISCV_HI20=26,
+    R_RISCV_LO12_I=27,
+    R_RISCV_LO12_S=28,
+    R_RISCV_TPREL_HI20=29,
+    R_RISCV_TPREL_LO12_I=30,
+    R_RISCV_TPREL_LO12_S=31,
+    R_RISCV_TPREL_ADD=32,
+    R_RISCV_ADD8=33,
+    R_RISCV_ADD16=34,
+    R_RISCV_ADD32=35,
+    R_RISCV_ADD64=36,
+    R_RISCV_SUB8=37,
+    R_RISCV_SUB16=38,
+    R_RISCV_SUB32=39,
+    R_RISCV_SUB64=40,
+    R_RISCV_GOT32_PCREL=41,
+    R_RISCV_ALIGN=43,
+    R_RISCV_RVC_BRANCH=44,
+    R_RISCV_RVC_JUMP=45,
+    R_RISCV_RELAX=51,
+    R_RISCV_SUB6=52,
+    R_RISCV_SET6=53,
+    R_RISCV_SET8=54,
+    R_RISCV_SET16=55,
+    R_RISCV_SET32=56,
+    R_RISCV_32_PCREL=57,
+    R_RISCV_IRELATIVE=58,
+    R_RISCV_PLT32=59,
+    R_RISCV_SET_ULEB128=60,
+    R_RISCV_SUB_ULEB128=61,
+    R_RISCV_TLSDESC_HI20=62,
+    R_RISCV_TLSDESC_LOAD_LO12=63,
+    R_RISCV_TLSDESC_ADD_LO12=64,
+    R_RISCV_TLSDESC_CALL=65,
+    _default_=Pass,
+)
+
 ENUM_RELOC_TYPE_S390X: Mapping[str, int] = dict(
     R_390_NONE=0,
     R_390_8=1,
@@ -1038,7 +1118,7 @@ ENUM_VERSYM = dict(
     _default_=Pass,
 )
 
-# PT_NOTE section types for all ELF types except ET_CORE
+# Note types for the GNU owner
 ENUM_NOTE_N_TYPE: Mapping[str, int] = dict(
     NT_GNU_ABI_TAG=1,
     NT_GNU_HWCAP=2,
@@ -1048,7 +1128,13 @@ ENUM_NOTE_N_TYPE: Mapping[str, int] = dict(
     _default_=Pass,
 )
 
-# PT_NOTE section types for ET_CORE
+# Note types for the Android owner
+ENUM_ANDROID_NOTE_N_TYPE: Mapping[str, int] = dict(
+    NT_VERSION=1,
+    _default_=Pass,
+)
+
+# Note types for the CORE owner in ET_CORE files
 ENUM_CORE_NOTE_N_TYPE: Mapping[str, int] = dict(
     NT_PRSTATUS=1,
     NT_FPREGSET=2,

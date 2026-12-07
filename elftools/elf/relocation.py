@@ -11,6 +11,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import IO, TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from ..common.construct_utils import ULEB128
 from ..common.exceptions import ELFRelocationError
 from ..common.utils import elf_assert, struct_parse
 from ..construct import Container
@@ -21,6 +22,7 @@ from .enums import (
     ENUM_RELOC_TYPE_LOONGARCH,
     ENUM_RELOC_TYPE_MIPS,
     ENUM_RELOC_TYPE_PPC64,
+    ENUM_RELOC_TYPE_RISCV,
     ENUM_RELOC_TYPE_S390X,
     ENUM_RELOC_TYPE_i386,
     ENUM_RELOC_TYPE_x64,
@@ -223,6 +225,10 @@ class RelrRelocationSection(Section, RelrRelocationTable):
             self['sh_offset'], self['sh_size'], self['sh_entsize'])
 
 
+# Recipe bytesize of a relocation that patches a ULEB128 encoded value
+_ULEB128_BYTESIZE = 0
+
+
 class _RelocationFunction(Protocol):
     def __call__(self, value: int, sym_value: int, offset: int, addend: int = 0) -> int: ...
 
@@ -259,8 +265,21 @@ def _bpf_64_32_reloc_calc_sym_plus_addend(value: int, sym_value: int, offset: in
     return (sym_value + addend) // 8 - 1
 
 
+def _riscv_reloc_calc_set6(value: int, sym_value: int, offset: int, addend: int = 0) -> int:
+    return (value & 0xc0) | ((sym_value + addend) & 0x3f)
+
+
+def _riscv_reloc_calc_sub6(value: int, sym_value: int, offset: int, addend: int = 0) -> int:
+    return (value & 0xc0) | ((value - sym_value - addend) & 0x3f)
+
+
 class RelocationHandler:
-    """ Handles the logic of relocations in ELF files.
+    """ Applies a supported subset of ELF relocations to section data,
+        primarily for reading DWARF sections.
+
+        Symbol values come directly from the linked symbol table's st_value
+        fields. This handler does not perform runtime symbol resolution,
+        account for load addresses, or implement general dynamic linking.
     """
     def __init__(self, elffile: ELFFile) -> None:
         self.elffile = elffile
@@ -270,15 +289,12 @@ class RelocationHandler:
             file. Return a RelocationSection object, or None if none was
             found.
         """
-        reloc_section_names = (
-                '.rel' + section.name,
-                '.rela' + section.name)
-        # Find the relocation section aimed at this one. Currently assume
-        # that either .rel or .rela section exists for this section, but
-        # not both.
+        # sh_info identifies the target section; names need not be unique.
+        # A zero index means no target section (e.g. for dynamic relocations).
         for relsection in self.elffile.iter_sections():
-            if (    isinstance(relsection, RelocationSection) and
-                    relsection.name in reloc_section_names):
+            if (isinstance(relsection, RelocationSection) and
+                    relsection['sh_info'] != 0 and
+                    self.elffile.get_section(relsection['sh_info']) == section):
                 return relsection
         return None
 
@@ -287,9 +303,15 @@ class RelocationHandler:
         stream: IO[bytes],
         reloc_section: RelocationSection,
     ) -> None:
-        """ Apply all relocations in reloc_section (a RelocationSection object)
-            to the given stream, that contains the data of the section that is
-            being relocated. The stream is modified as a result.
+        """ Apply reloc_section's relocations in place to a stream containing
+            the target section's data, starting at stream offset 0. The stream
+            must support reading, writing, and seeking.
+
+            Each r_offset is used directly as a position within this stream,
+            matching section-relative offsets in relocatable (ET_REL) files.
+            The target section's offset within the ELF file is not added.
+            Virtual addresses in executable/shared-object dynamic relocations
+            are not translated to stream offsets by this API.
         """
         # The symbol table associated with this relocation section
         symtab = self.elffile.get_section(reloc_section['sh_link'])
@@ -303,6 +325,18 @@ class RelocationHandler:
         reloc: Relocation,
         symtab: SymbolTableSection,
     ) -> None:
+        arch = self.elffile.get_machine_arch()
+        reloc_type = reloc['r_info_type']
+
+        # NONE has no target field and needs no symbol lookup. MIPS64 packs
+        # up to three operations into one entry; r_info_type is only the first.
+        # If a later operation is non-NONE, let the unsupported combination
+        # raise an error below instead of silently skipping the entire entry.
+        is_mips_composed = arch == 'MIPS' and (
+            reloc.entry.get('r_type2', 0) != 0 or reloc.entry.get('r_type3', 0) != 0)
+        if reloc_type in self._RELOCATION_NONE_TYPES.get(arch, ()) and not is_mips_composed:
+            return
+
         # Preparations for performing the relocation: obtain the value of
         # the symbol mentioned in the relocation, as well as the relocation
         # recipe which tells us how to actually perform it.
@@ -312,20 +346,19 @@ class RelocationHandler:
                 'Invalid symbol reference in relocation: index {}'.format(reloc['r_info_sym']))
         sym_value = symtab.get_symbol(reloc['r_info_sym'])['st_value']
 
-        reloc_type = reloc['r_info_type']
         recipe = None
 
-        if self.elffile.get_machine_arch() == 'x86':
+        if arch == 'x86':
             if reloc.is_RELA():
                 raise ELFRelocationError(
                     f'Unexpected RELA relocation for x86: {reloc}')
             recipe = self._RELOCATION_RECIPES_X86.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'x64':
+        elif arch == 'x64':
             if not reloc.is_RELA():
                 raise ELFRelocationError(
                     f'Unexpected REL relocation for x64: {reloc}')
             recipe = self._RELOCATION_RECIPES_X64.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'MIPS':
+        elif arch == 'MIPS':
             if reloc.is_RELA():
                 if (
                     reloc_type == ENUM_RELOC_TYPE_MIPS['R_MIPS_64']
@@ -340,31 +373,45 @@ class RelocationHandler:
                 recipe = self._RELOCATION_RECIPES_MIPS_RELA.get(reloc_type, None)
             else:
                 recipe = self._RELOCATION_RECIPES_MIPS_REL.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'ARM':
+        elif arch == 'ARM':
             if reloc.is_RELA():
                 raise ELFRelocationError(
                     f'Unexpected RELA relocation for ARM: {reloc}')
             recipe = self._RELOCATION_RECIPES_ARM.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'AArch64':
+        elif arch == 'AArch64':
             recipe = self._RELOCATION_RECIPES_AARCH64.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == '64-bit PowerPC':
+        elif arch == '64-bit PowerPC':
             recipe = self._RELOCATION_RECIPES_PPC64.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'IBM S/390':
+        elif arch == 'IBM S/390':
             recipe = self._RELOCATION_RECIPES_S390X.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'Linux BPF - in-kernel virtual machine':
+        elif arch == 'Linux BPF - in-kernel virtual machine':
             recipe = self._RELOCATION_RECIPES_EBPF.get(reloc_type, None)
-        elif self.elffile.get_machine_arch() == 'LoongArch':
+        elif arch == 'LoongArch':
             if not reloc.is_RELA():
                 raise ELFRelocationError(
                     f'Unexpected REL relocation for LoongArch: {reloc}')
             recipe = self._RELOCATION_RECIPES_LOONGARCH.get(reloc_type, None)
+        elif arch == 'RISC-V':
+            if not reloc.is_RELA():
+                raise ELFRelocationError(
+                    f'Unexpected REL relocation for RISC-V: {reloc}')
+            recipe = self._RELOCATION_RECIPES_RISCV.get(reloc_type, None)
 
         if recipe is None:
+            # Avoid a circular import through descriptions -> dynamic -> relocation.
+            from .descriptions import describe_reloc_type
+
+            name = describe_reloc_type(reloc_type, self.elffile)
+            detail = f'{reloc_type} ({name})' if name.startswith('R_') else str(reloc_type)
             raise ELFRelocationError(
-                    f'Unsupported relocation type: {reloc_type}')
+                    f'Unsupported relocation type: {detail} for {arch}')
 
         # So now we have everything we need to actually perform the relocation.
         # Let's get to it:
+
+        if recipe.bytesize == _ULEB128_BYTESIZE:
+            self._do_apply_uleb128_relocation(stream, reloc, recipe, sym_value)
+            return
 
         # 0. Find out which struct we're going to be using to read this value
         #    from the stream and write it back.
@@ -399,9 +446,55 @@ class RelocationHandler:
         relocated_value = relocated_value % (2 ** (recipe.bytesize * 8))
         value_struct.build_stream(relocated_value, stream)
 
-    # Relocations are represented by "recipes". Each recipe specifies:
+    def _do_apply_uleb128_relocation(
+        self,
+        stream: IO[bytes],
+        reloc: Relocation,
+        recipe: _RELOCATION_RECIPE_TYPE,
+        sym_value: int,
+    ) -> None:
+        # The relocated value is written back in the same number of bytes as
+        # the original encoding, as ld does, so the data that follows it does
+        # not move.
+        original_value = struct_parse(ULEB128(''), stream, stream_pos=reloc['r_offset'])
+        length = stream.tell() - reloc['r_offset']
+        relocated_value = recipe.calc_func(
+            value=original_value,
+            sym_value=sym_value,
+            offset=reloc['r_offset'],
+            addend=reloc['r_addend'] if recipe.has_addend else 0)
+        relocated_value %= 2 ** (7 * length)
+        encoded = bytearray()
+        for i in range(length):
+            byte = relocated_value & 0x7f
+            relocated_value >>= 7
+            if i < length - 1:
+                byte |= 0x80
+            encoded.append(byte)
+        stream.seek(reloc['r_offset'])
+        stream.write(encoded)
+
+    # NONE relocations are handled before symbol lookup or target access, so
+    # they do not have recipes describing a field to read and write.
+    _RELOCATION_NONE_TYPES: Mapping[str, tuple[int, ...]] = {
+        'x86': (ENUM_RELOC_TYPE_i386['R_386_NONE'],),
+        'x64': (ENUM_RELOC_TYPE_x64['R_X86_64_NONE'],),
+        'MIPS': (ENUM_RELOC_TYPE_MIPS['R_MIPS_NONE'],),
+        'ARM': (ENUM_RELOC_TYPE_ARM['R_ARM_NONE'],),
+        # The AArch64 ABI accepts both 0 and the historical value 256.
+        'AArch64': (0, ENUM_RELOC_TYPE_AARCH64['R_AARCH64_NONE']),
+        '64-bit PowerPC': (ENUM_RELOC_TYPE_PPC64['R_PPC64_NONE'],),
+        'IBM S/390': (ENUM_RELOC_TYPE_S390X['R_390_NONE'],),
+        'Linux BPF - in-kernel virtual machine': (ENUM_RELOC_TYPE_BPF['R_BPF_NONE'],),
+        'LoongArch': (ENUM_RELOC_TYPE_LOONGARCH['R_LARCH_NONE'],),
+        'RISC-V': (ENUM_RELOC_TYPE_RISCV['R_RISCV_NONE'],),
+    }
+
+    # Other relocations are represented by "recipes". Each recipe specifies:
     #  bytesize: The number of bytes to read (and write back) to the section.
     #            This is the unit of data on which relocation is performed.
+    #            _ULEB128_BYTESIZE marks a ULEB128 encoded value, which keeps
+    #            the length it already has.
     #  has_addend: Does this relocation have an extra addend?
     #  calc_func: A function that performs the relocation on an extracted
     #             value, and returns the updated value.
@@ -432,15 +525,11 @@ class RelocationHandler:
 
     # https://dmz-portal.mips.com/wiki/MIPS_relocation_types
     _RELOCATION_RECIPES_MIPS_REL: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_MIPS['R_MIPS_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=4, has_addend=False, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_MIPS['R_MIPS_32']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=False,
             calc_func=_reloc_calc_sym_plus_value),
     }
     _RELOCATION_RECIPES_MIPS_RELA: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_MIPS['R_MIPS_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=4, has_addend=True, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_MIPS['R_MIPS_32']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=True,
             calc_func=_reloc_calc_sym_plus_value),
@@ -459,19 +548,20 @@ class RelocationHandler:
     }
 
     _RELOCATION_RECIPES_X86: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_i386['R_386_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=4, has_addend=False, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_i386['R_386_32']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=False,
             calc_func=_reloc_calc_sym_plus_value),
         ENUM_RELOC_TYPE_i386['R_386_PC32']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=False,
             calc_func=_reloc_calc_sym_plus_value_pcrel),
+        # The location of a thread-local variable in the debug sections of an
+        # object file: its offset in its TLS section, as objdump applies it.
+        ENUM_RELOC_TYPE_i386['R_386_TLS_LDO_32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=False,
+            calc_func=_reloc_calc_sym_plus_value),
     }
 
     _RELOCATION_RECIPES_X64: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_x64['R_X86_64_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=8, has_addend=True, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_x64['R_X86_64_64']: _RELOCATION_RECIPE_TYPE(
             bytesize=8, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
         ENUM_RELOC_TYPE_x64['R_X86_64_PC32']: _RELOCATION_RECIPE_TYPE(
@@ -481,12 +571,16 @@ class RelocationHandler:
             bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
         ENUM_RELOC_TYPE_x64['R_X86_64_32S']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        # The location of a thread-local variable in the debug sections of an
+        # object file: its offset in its TLS section, as objdump applies it.
+        ENUM_RELOC_TYPE_x64['R_X86_64_DTPOFF32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_x64['R_X86_64_DTPOFF64']: _RELOCATION_RECIPE_TYPE(
+            bytesize=8, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
     }
 
     # https://www.kernel.org/doc/html/latest/bpf/llvm_reloc.html#different-relocation-types
     _RELOCATION_RECIPES_EBPF: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_BPF['R_BPF_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=8, has_addend=False, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_BPF['R_BPF_64_64']: _RELOCATION_RECIPE_TYPE(
             bytesize=8, has_addend=False, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_BPF['R_BPF_64_32']: _RELOCATION_RECIPE_TYPE(
@@ -501,8 +595,6 @@ class RelocationHandler:
 
     # https://github.com/loongson/la-abi-specs/blob/release/laelf.adoc
     _RELOCATION_RECIPES_LOONGARCH: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
-        ENUM_RELOC_TYPE_LOONGARCH['R_LARCH_NONE']: _RELOCATION_RECIPE_TYPE(
-            bytesize=4, has_addend=False, calc_func=_reloc_calc_identity),
         ENUM_RELOC_TYPE_LOONGARCH['R_LARCH_32']: _RELOCATION_RECIPE_TYPE(
             bytesize=4, has_addend=True,
             calc_func=_reloc_calc_sym_plus_addend),
@@ -539,6 +631,56 @@ class RelocationHandler:
         ENUM_RELOC_TYPE_LOONGARCH['R_LARCH_64_PCREL']: _RELOCATION_RECIPE_TYPE(
             bytesize=8, has_addend=True,
             calc_func=_reloc_calc_sym_plus_addend_pcrel),
+    }
+
+    # https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#relocations
+    # Linker relaxation can still change code size, so a difference between
+    # two labels is emitted as a pair of relocations, ADD and SUB, or SET and
+    # SUB, applied one after the other to the same place.
+    _RELOCATION_RECIPES_RISCV: Mapping[int, _RELOCATION_RECIPE_TYPE] = {
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_64']: _RELOCATION_RECIPE_TYPE(
+            bytesize=8, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_32_PCREL']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True,
+            calc_func=_reloc_calc_sym_plus_addend_pcrel),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_ADD8']: _RELOCATION_RECIPE_TYPE(
+            bytesize=1, has_addend=True, calc_func=_reloc_calc_sym_plus_value),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_ADD16']: _RELOCATION_RECIPE_TYPE(
+            bytesize=2, has_addend=True, calc_func=_reloc_calc_sym_plus_value),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_ADD32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_value),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_ADD64']: _RELOCATION_RECIPE_TYPE(
+            bytesize=8, has_addend=True, calc_func=_reloc_calc_sym_plus_value),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB8']: _RELOCATION_RECIPE_TYPE(
+            bytesize=1, has_addend=True,
+            calc_func=_reloc_calc_value_minus_sym_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB16']: _RELOCATION_RECIPE_TYPE(
+            bytesize=2, has_addend=True,
+            calc_func=_reloc_calc_value_minus_sym_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True,
+            calc_func=_reloc_calc_value_minus_sym_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB64']: _RELOCATION_RECIPE_TYPE(
+            bytesize=8, has_addend=True,
+            calc_func=_reloc_calc_value_minus_sym_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB6']: _RELOCATION_RECIPE_TYPE(
+            bytesize=1, has_addend=True, calc_func=_riscv_reloc_calc_sub6),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SET6']: _RELOCATION_RECIPE_TYPE(
+            bytesize=1, has_addend=True, calc_func=_riscv_reloc_calc_set6),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SET8']: _RELOCATION_RECIPE_TYPE(
+            bytesize=1, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SET16']: _RELOCATION_RECIPE_TYPE(
+            bytesize=2, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SET32']: _RELOCATION_RECIPE_TYPE(
+            bytesize=4, has_addend=True, calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SET_ULEB128']: _RELOCATION_RECIPE_TYPE(
+            bytesize=_ULEB128_BYTESIZE, has_addend=True,
+            calc_func=_reloc_calc_sym_plus_addend),
+        ENUM_RELOC_TYPE_RISCV['R_RISCV_SUB_ULEB128']: _RELOCATION_RECIPE_TYPE(
+            bytesize=_ULEB128_BYTESIZE, has_addend=True,
+            calc_func=_reloc_calc_value_minus_sym_addend),
     }
 
     _RELOCATION_RECIPES_S390X: Mapping[int, _RELOCATION_RECIPE_TYPE] = {

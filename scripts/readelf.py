@@ -16,7 +16,7 @@ import re
 import sys
 import traceback
 from functools import cached_property
-from typing import IO, TYPE_CHECKING, TypedDict
+from typing import IO, TYPE_CHECKING
 
 # For running from development directory. It should take precedence over the
 # installed pyelftools.
@@ -89,6 +89,7 @@ from elftools.elf.gnuversions import (
 )
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import (
+    ARMAttribute,
     NoteSection,
     SymbolTableIndexSection,
     SymbolTableSection,
@@ -100,18 +101,6 @@ if TYPE_CHECKING:
     from elftools.dwarf.compileunit import CompileUnit
     from elftools.dwarf.dwarfinfo import DWARFInfo
     from elftools.elf.sections import Section
-
-    class VersionInfo(TypedDict):
-        versym: GNUVerSymSection | None
-        verdef: GNUVerDefSection | None
-        verneed: GNUVerNeedSection | None
-        type: str | None
-
-    class SymbolVersion(TypedDict):
-        index: str | int | None
-        name: str | None
-        filename: str | None
-        hidden: bool | None
 
 
 def _get_cu_base(cu: CompileUnit):
@@ -491,13 +480,14 @@ class ReadElf:
             else: # 64
                 self._emitline('   Num:    Value          Size Type    Bind   Vis      Ndx Name')
 
+            versym = self._version_sections.get(section_index)
             for nsym, symbol in enumerate(section.iter_symbols()):
                 version_info = ''
                 # readelf doesn't display version info for Solaris versioning
                 if (section['sh_type'] == 'SHT_DYNSYM' and
-                        self._versioninfo['type'] == 'GNU'):
-                    version = self._symbol_version(nsym)
-                    if (version['name'] != symbol.name and
+                        versym is not None and versym.is_gnu):
+                    version = versym.get_symbol_version(nsym)
+                    if (version is not None and version['name'] != symbol.name and
                         version['index'] not in ('VER_NDX_LOCAL',
                                                  'VER_NDX_GLOBAL')):
                         if version['filename']:
@@ -527,12 +517,14 @@ class ReadElf:
                 symbol_shndx = describe_symbol_shndx(
                     self._get_symbol_shndx(symbol, nsym, section_index)
                 )
+                symbol_bind = describe_symbol_bind(
+                    symbol['st_info']['bind'], self.elffile)
                 self._emitline(
                     f"{nsym:6d}: "
                     f"{self._format_hex(symbol['st_value'], fullhex=True, lead0x=False)} "
                     f"{symbol_size} "
                     f"{describe_symbol_type(symbol['st_info']['type']):<7} "
-                    f"{describe_symbol_bind(symbol['st_info']['bind']):<6} "
+                    f"{symbol_bind:<6} "
                     f"{describe_symbol_other(symbol['st_other']):<7} "
                     f"{symbol_shndx:>4} "
                     f"{_format_symbol_name(symbol_name):.25}{version_info}"
@@ -557,43 +549,67 @@ class ReadElf:
 
             padding = 20 + (8 if self.elffile.elfclass == 32 else 0)
             for tag in section.iter_tags():
-                if tag.entry.d_tag == 'DT_NEEDED':
+                # Enum decoding returns a 'DT_*' string for a known tag and
+                # preserves an unknown tag as an int (_default_=Pass). Recover
+                # the number for the Tag column, keeping d_tag for dispatch.
+                d_tag = tag.entry.d_tag
+                tag_number = ENUM_D_TAG[d_tag] if isinstance(d_tag, str) else d_tag
+                # d_tag is stored as a signed 32- or 64-bit integer, but readelf
+                # prints its original bit pattern as unsigned hex. Masking to
+                # the ELF word size turns -1 into 0xffffffff (32-bit) or
+                # 0xffffffffffffffff (64-bit). Only the display value changes.
+                tag_number &= (1 << self.elffile.elfclass) - 1
+                if isinstance(d_tag, int):
+                    # Unknown tags have no symbolic name or known value
+                    # semantics. Match readelf's range-based label and raw hex
+                    # value, before reaching the string operations below.
+                    if ENUM_D_TAG['DT_LOOS'] <= tag_number <= ENUM_D_TAG['DT_HIOS']:
+                        tag_type = f'Operating System specific: {tag_number:x}'
+                    elif ENUM_D_TAG['DT_LOPROC'] <= tag_number <= ENUM_D_TAG['DT_HIPROC']:
+                        tag_type = f'Processor Specific: {tag_number:x}'
+                    else:
+                        tag_type = f'<unknown>: {tag_number:x}'
+                    parsed = f"{tag['d_val']:#x}"
+                elif d_tag == 'DT_NEEDED':
                     parsed = f'Shared library: [{tag.needed}]'
-                elif tag.entry.d_tag == 'DT_RPATH':
+                elif d_tag == 'DT_RPATH':
                     parsed = f'Library rpath: [{tag.rpath}]'
-                elif tag.entry.d_tag == 'DT_RUNPATH':
+                elif d_tag == 'DT_RUNPATH':
                     parsed = f'Library runpath: [{tag.runpath}]'
-                elif tag.entry.d_tag == 'DT_SONAME':
+                elif d_tag == 'DT_SONAME':
                     parsed = f'Library soname: [{tag.soname}]'
-                elif tag.entry.d_tag.endswith(('SZ', 'ENT')):
+                elif d_tag.endswith(('SZ', 'ENT')):
                     parsed = f"{int(tag['d_val'])} (bytes)"
-                elif tag.entry.d_tag == 'DT_FLAGS':
+                elif d_tag == 'DT_FLAGS':
                     parsed = describe_dt_flags(tag.entry.d_val)
-                elif tag.entry.d_tag == 'DT_FLAGS_1':
+                elif d_tag == 'DT_FLAGS_1':
                     parsed = f'Flags: {describe_dt_flags_1(tag.entry.d_val)}'
-                elif tag.entry.d_tag.endswith(('NUM', 'COUNT')):
+                elif d_tag.endswith(('NUM', 'COUNT')):
                     parsed = f"{int(tag['d_val'])}"
-                elif tag.entry.d_tag == 'DT_PLTREL':
+                elif d_tag == 'DT_PLTREL':
                     s = describe_dyn_tag(tag.entry.d_val)
                     s = s.removeprefix('DT_')
                     parsed = f'{s}'
-                elif tag.entry.d_tag == 'DT_MIPS_FLAGS':
+                elif d_tag == 'DT_MIPS_FLAGS':
                     parsed = describe_rh_flags(tag.entry.d_val)
-                elif tag.entry.d_tag in ('DT_MIPS_SYMTABNO',
-                                         'DT_MIPS_LOCAL_GOTNO'):
+                elif d_tag in ('DT_MIPS_SYMTABNO', 'DT_MIPS_LOCAL_GOTNO'):
                     parsed = str(tag.entry.d_val)
-                elif tag.entry.d_tag == 'DT_AARCH64_BTI_PLT':
+                elif d_tag == 'DT_AARCH64_BTI_PLT':
                     parsed = ''
                 else:
                     parsed = '{:#x}'.format(tag['d_val'])
 
+                # Known tags display their name without the 'DT_' prefix;
+                # unknown integers already received a descriptive label above.
+                if isinstance(d_tag, str):
+                    tag_type = d_tag[3:]
                 tag_value = self._format_hex(
-                    ENUM_D_TAG.get(tag.entry.d_tag, tag.entry.d_tag),
+                    tag_number,
                     fullhex=True,
                     lead0x=True,
                 )
                 self._emitline(
-                    f" {tag_value} {f'({tag.entry.d_tag[3:]})':<{padding}} {parsed}"
+                    f" {tag_value} {f'({tag_type})':<{padding}} {parsed}"
                 )
         if not has_dynamic_sections:
             self._emitline("\nThere is no dynamic section in this file.")
@@ -634,6 +650,7 @@ class ReadElf:
 
             # The symbol table section pointed to in sh_link
             symtable = self.elffile.get_section(section['sh_link'])
+            versym = self._version_sections.get(section['sh_link'])
 
             for rel in section.iter_relocations():
                 hexwidth = 8 if self.elffile.elfclass == 32 else 12
@@ -665,7 +682,8 @@ class ReadElf:
                         version = ''
                     else:
                         symbol_name = symbol.name
-                        version = self._symbol_version(rel['r_info_sym'])
+                        version = (versym.get_symbol_version(rel['r_info_sym'])
+                                   if versym is not None else None)
                         version = (version['name']
                                    if version and version['name'] else '')
                     symbol_name = f'{symbol_name:.22}'
@@ -734,11 +752,13 @@ class ReadElf:
     def display_version_info(self) -> None:
         """ Display the version info contained in the file
         """
-        if not self._versioninfo['type']:
+        sections = [section for section in self.elffile.iter_sections()
+                    if isinstance(section, (GNUVerSymSection, GNUVerDefSection, GNUVerNeedSection))]
+        if not sections:
             self._emitline("\nNo version information found in this file.")
             return
 
-        for section in self.elffile.iter_sections():
+        for section in sections:
             if isinstance(section, GNUVerSymSection):
                 self._print_version_section_header(section, 'Version symbols')
                 num_symbols = section.num_symbols()
@@ -750,7 +770,7 @@ class ReadElf:
 
                     for idx in range(idx_by_4, min(idx_by_4 + 4, num_symbols)):
 
-                        symbol_version = self._symbol_version(idx)
+                        symbol_version = section.get_symbol_version(idx)
                         if symbol_version['index'] == 'VER_NDX_LOCAL':
                             version_index = 0
                             version_name = '(*local*)'
@@ -1033,65 +1053,12 @@ class ReadElf:
         )
 
     @cached_property
-    def _versioninfo(self) -> VersionInfo:
-        """ Search and initialize informations about version related sections
-            and the kind of versioning used (GNU or Solaris).
+    def _version_sections(self) -> dict[int, GNUVerSymSection]:
+        """ Map symbol table section indices to their version symbol sections.
         """
-        info = {'versym': None, 'verdef': None,
-                             'verneed': None, 'type': None}
-
-        for section in self.elffile.iter_sections():
-            if isinstance(section, GNUVerSymSection):
-                info['versym'] = section
-            elif isinstance(section, GNUVerDefSection):
-                info['verdef'] = section
-            elif isinstance(section, GNUVerNeedSection):
-                info['verneed'] = section
-            elif isinstance(section, DynamicSection):
-                for tag in section.iter_tags():
-                    if tag['d_tag'] == 'DT_VERSYM':
-                        info['type'] = 'GNU'
-                        break
-
-        if not info['type'] and (info['verneed'] or info['verdef']):
-            info['type'] = 'Solaris'
-
-        return info
-
-    def _symbol_version(self, nsym: int) -> SymbolVersion | None:
-        """ Return a dict containing information on the
-            or None if no version information is available
-        """
-        symbol_version = dict.fromkeys(('index', 'name', 'filename', 'hidden'))
-
-        if (not self._versioninfo['versym'] or
-                nsym >= self._versioninfo['versym'].num_symbols()):
-            return None
-
-        symbol = self._versioninfo['versym'].get_symbol(nsym)
-        index = symbol.entry['ndx']
-        if index not in ('VER_NDX_LOCAL', 'VER_NDX_GLOBAL'):
-            index = int(index)
-
-            # In GNU versioning mode, the highest bit is used to
-            # store whether the symbol is hidden or not.
-            if self._versioninfo['type'] == 'GNU' and index & 0x8000:
-                index &= ~0x8000
-                symbol_version['hidden'] = True
-
-            if (self._versioninfo['verdef'] and
-                    index <= self._versioninfo['verdef'].num_versions()):
-                _, verdaux_iter = \
-                        self._versioninfo['verdef'].get_version(index)
-                symbol_version['name'] = next(verdaux_iter).name
-            else:
-                verneed, vernaux = \
-                        self._versioninfo['verneed'].get_version(index)
-                symbol_version['name'] = vernaux.name
-                symbol_version['filename'] = verneed.name
-
-        symbol_version['index'] = index
-        return symbol_version
+        return {section['sh_link']: section
+                for section in self.elffile.iter_sections()
+                if isinstance(section, GNUVerSymSection)}
 
     def _section_from_spec(self, spec: int | str) -> Section | None:
         """ Retrieve a section given a "spec" (either number or name).
@@ -1286,6 +1253,9 @@ class ReadElf:
                 continue
 
             lineprogram_list.append(lineprogram)
+            # File and directory numbers are 0 based in DWARFv5
+            ver5 = lineprogram['version'] >= 5
+            index_base = 0 if ver5 else 1
             cu_filename = bytes2str(lineprogram['file_entry'][0].name)
             if lineprogram['include_directory']:
                 # GNU readelf 2.38 only outputs directory in wide mode
@@ -1305,19 +1275,19 @@ class ReadElf:
                 if state is None:
                     # Special handling for commands that don't set a new state
                     if entry.command == DW_LNS_set_file:
-                        file_entry = lineprogram['file_entry'][entry.args[0] - 1]
-                        if file_entry.dir_index == 0:
+                        file_entry = lineprogram['file_entry'][entry.args[0] - index_base]
+                        if file_entry.dir_index == 0 and not ver5:
                             # current directory
                             self._emitline(f'\n./{bytes2str(file_entry.name)}:[++]')
                         else:
                             self._emitline('\n{}/{}:'.format(
-                                bytes2str(lineprogram['include_directory'][file_entry.dir_index - 1]),
+                                bytes2str(lineprogram['include_directory'][file_entry.dir_index - index_base]),
                                 bytes2str(file_entry.name)))
                     elif entry.command == DW_LNE_define_file:
                         self._emitline('{}:'.format(bytes2str(lineprogram['include_directory'][entry.args[0].dir_index])))
                 elif lineprogram['version'] < 4 or self.elffile['e_machine'] == 'EM_PPC64':
                     filename = bytes2str(
-                        lineprogram['file_entry'][state.file - 1].name
+                        lineprogram['file_entry'][state.file - index_base].name
                     )
                     line = state.line if not state.end_sequence else '-'
                     address = (
@@ -1333,7 +1303,7 @@ class ReadElf:
                     # In readelf, on non-VLIW machines there is no op_index postfix after address.
                     # It used to be unconditional.
                     filename = bytes2str(
-                        lineprogram['file_entry'][state.file - 1].name
+                        lineprogram['file_entry'][state.file - index_base].name
                     )
                     line = f"{state.line:11d}" if not state.end_sequence else '-'
                     address = (
@@ -1728,7 +1698,7 @@ class ReadElf:
         self._emitline(f'  Segment size:    {int(cu.segment_selector_size)}')
         self._emitline(f'  Offset entries:  {int(cu.offset_count)}\n')
         if cu.offsets:
-            self._emitline(f'  Offsets starting at 0x{cu.offset_table_offset:x}:')
+            self._emitline(f'   Offset Entries starting at 0x{cu.offset_table_offset:x}:')
             for i_offset in enumerate(cu.offsets):
                 self._emitline(f"    [{i_offset[0]:6d}] 0x{i_offset[1]:x}")
 
@@ -1856,12 +1826,13 @@ class ReadElf:
         for s in attr_sec.iter_subsections():
             self._emitline("Attribute Section: {}".format(s.header['vendor_name']))
             for ss in s.iter_subsubsections():
-                h_val = "" if ss.header.extra is None else " ".join(f"{int(x)}" for x in ss.header.extra)
+                h_val = " ".join(str(x) for x in ss.header.extra)
                 self._emitline(descriptor(ss.header.tag, h_val, None))
 
                 for attr in ss.iter_attributes():
                     self._emit('  ')
-                    self._emitline(descriptor(attr.tag, attr.value, attr.extra))
+                    vendor_name = attr.vendor_name if isinstance(attr, ARMAttribute) else None
+                    self._emitline(descriptor(attr.tag, attr.value, vendor_name))
 
     def _display_arch_specific_arm(self) -> None:
         """ Display the ARM architecture-specific info contained in the file.

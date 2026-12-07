@@ -45,8 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from collections.abc import Container as TContainer
     from types import TracebackType
-
-    from typing_extensions import Self  # 3.11+
+    from typing import Self
 
     from ..construct.lib.container import Container
 
@@ -297,7 +296,9 @@ class ELFFile:
             this file.
 
             If relocate_dwarf_sections is True, relocations for DWARF sections
-            are looked up and applied.
+            are looked up and applied in relocatable (ET_REL) files. Linked
+            executables and shared objects already contain relocated data;
+            any retained relocation entries are not applied again.
 
             If follow_links is True, we will try to load the external and/or supplementary
             object file (if any), and use it to resolve references and imports.
@@ -332,10 +333,6 @@ class ELFFile:
                          '.debug_sup', '.gnu_debugaltlink', '.debug_types',
                          ]
 
-        compressed = self.has_section('.zdebug_info')
-        if compressed:
-            section_names = [f'.z{s[1:]}' for s in section_names]
-
         # As it is loaded in the process image, .eh_frame cannot be compressed
         section_names.append('.eh_frame')
 
@@ -350,13 +347,19 @@ class ELFFile:
         debug_sections: dict[str, DebugSectionDescriptor | None] = {}
         for secname in section_names:
             section = self.get_section_by_name(secname)
+            compressed = False
+            if section is None and secname.startswith('.debug_'):
+                # GNU-style compressed section. A section that compression
+                # would not make smaller keeps its .debug_ name.
+                section = self.get_section_by_name(f'.z{secname[1:]}')
+                compressed = section is not None
             if section is None:
                 debug_sections[secname] = None
             else:
                 dwarf_section = self._read_dwarf_section(
                     section,
                     relocate_dwarf_sections)
-                if compressed and secname.startswith('.z'):
+                if compressed:
                     dwarf_section = self._decompress_dwarf_section(dwarf_section)
                 debug_sections[secname] = dwarf_section
 
@@ -654,6 +657,11 @@ class ELFFile:
         """
         return self.header[name]
 
+    def __repr__(self) -> str:
+        endian = 'little' if self.little_endian else 'big'
+        return (f"<{type(self).__name__} ELF{self.elfclass} {endian}-endian "
+                f"type={self['e_type']!r} machine={self['e_machine']!r}>")
+
     def _identify_file(self) -> None:
         """ Verify the ELF file and identify its class and endianness.
         """
@@ -905,7 +913,7 @@ class ELFFile:
         relocate_dwarf_sections: bool,
     ) -> DebugSectionDescriptor:
         """ Read the contents of a DWARF section from the stream and return a
-            DebugSectionDescriptor. Apply relocations if asked to.
+            DebugSectionDescriptor. Relocate ET_REL data if requested.
         """
         phantom_bytes = self.has_phantom_bytes()
         # The section data is read into a new stream, for processing
@@ -913,7 +921,10 @@ class ELFFile:
         section_data = section.data()
         section_stream.write(section_data[::2] if phantom_bytes else section_data)
 
-        if relocate_dwarf_sections:
+        # Linkers can retain relocation entries in ET_EXEC/ET_DYN files
+        # (e.g. with --emit-relocs), but have already applied them. Reapplying
+        # REL entries would treat the relocated value as the original addend.
+        if relocate_dwarf_sections and self['e_type'] == 'ET_REL':
             reloc_handler = RelocationHandler(self)
             reloc_section = reloc_handler.find_relocations_for_section(section)
             if reloc_section is not None:

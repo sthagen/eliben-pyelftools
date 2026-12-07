@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
-from ..common.utils import struct_parse
+from ..common.utils import stream_read, struct_parse
 from ..construct import CString
 from .constants import SH_FLAGS
 from .notes import iter_notes
@@ -31,19 +31,23 @@ class Segment:
     def data(self) -> bytes:
         """ The segment data from the file.
         """
-        self.stream.seek(self['p_offset'])
-        return self.stream.read(self['p_filesz'])
+        return stream_read(self.stream, self['p_offset'], self['p_filesz'])
 
     @overload
     def __getitem__(self, name: Literal["p_filesz", "p_memsz", "p_offset", "p_vaddr"]) -> int: ...
     @overload
-    def __getitem__(self, name: Literal["p_type"]) -> str: ...
+    def __getitem__(self, name: Literal["p_type"]) -> str | int: ...
     @overload
     def __getitem__(self, name: str) -> Any: ...
     def __getitem__(self, name: str) -> Any:
         """ Implement dict-like access to header entries
         """
         return self.header[name]
+
+    def __repr__(self) -> str:
+        return (f"<{type(self).__name__} type={self['p_type']!r} "
+                f"vaddr={self['p_vaddr']:#x} filesz={self['p_filesz']:#x} "
+                f"memsz={self['p_memsz']:#x}>")
 
     def section_in_segment(self, section: Section) -> bool:
         """ Is the given section contained in this segment?
@@ -53,8 +57,8 @@ class Segment:
             elf/include/internal.h in the source of binutils.
         """
         # Only the 'strict' checks from ELF_SECTION_IN_SEGMENT_1 are included
-        segtype: str = self['p_type']
-        sectype: str = section['sh_type']
+        segtype = self['p_type']
+        sectype = section['sh_type']
         secflags: int = section['sh_flags']
 
         # Only PT_LOAD, PT_GNU_RELRO and PT_TLS segments can contain SHF_TLS
